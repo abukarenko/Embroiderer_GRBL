@@ -14,6 +14,16 @@ void embroidery_stitch_complete(void);
 uint8_t embroidery_finish_stitch(void);
 uint16_t embroidery_speed_for_distance_squared(float distance_squared);
 void embroidery_trim(void);
+void embroidery_begin(void);
+void embroidery_allow_start(uint8_t allowed);
+uint8_t embroidery_can_auto_start(void);
+uint8_t embroidery_start_allowed(void);
+float embroidery_start_speed(void);
+void embroidery_remember_speed(float speed);
+void embroidery_before_jump(float length);
+uint8_t embroidery_defer_hold(void);
+void embroidery_service_pause(void);
+void embroidery_motion_set_active(uint8_t active);
 
 void grbl_platform_stepper_init(void);
 void grbl_platform_stepper_enable(uint8_t disable);

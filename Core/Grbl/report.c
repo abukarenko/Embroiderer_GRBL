@@ -216,6 +216,11 @@ void report_grbl_settings() {
   report_util_float_setting(34, settings.embroidery_neutral_pwm * 0.1f, 1);
   report_util_float_setting(35, settings.embroidery_long_pwm * 0.1f, 1);
   report_util_float_setting(36, settings.embroidery_short_pwm * 0.1f, 1);
+  report_util_float_setting(37, settings.embroidery_start_pwm * 0.1f, 1);
+  report_util_uint8_setting(38, settings.embroidery_auto_start);
+  report_util_float_setting(39, settings.embroidery_trim_length, 3);
+  report_util_uint8_setting(40, settings.embroidery_tail_stitches);
+  report_util_uint8_setting(41, settings.embroidery_monochrome);
   uint8_t idx, set_idx;
   uint8_t val = AXIS_SETTINGS_START_VAL;
   for (set_idx=0; set_idx<AXIS_N_SETTINGS; set_idx++) {

@@ -29,11 +29,13 @@ class Board:
                 if segment['p_type'] == 'PT_LOAD':
                     self.uc.mem_write(segment['p_vaddr'], segment.data())
         self.tick = 0
+        self.put32(0x40010C08, 1 << 14)
         self.events = []
         self.polls = 0
         self.pwm_history = []
         self.planned = []
         self.mock_planner = False
+        self.real_realtime = False
         self.output_history = []
         self.feedback = []
         self.serial = bytearray()
@@ -63,7 +65,7 @@ class Board:
         return struct.unpack('<I', self.uc.mem_read(address, 4))[0]
 
     def needle(self, down):
-        self.put32(0x40010C08, 0x8000 if down else 0)
+        self.put32(0x40010C08, (self.get32(0x40010C08) & ~0x8000) | (0x8000 if down else 0))
 
     def ret(self, value=0):
         self.uc.reg_write(UC_ARM_REG_R0, value)
@@ -93,16 +95,25 @@ class Board:
         elif at('plan_buffer_line') and self.mock_planner:
             self.planned.append((self.polls, bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R1), 12))))
             self.ret(1)
-        elif at('protocol_execute_realtime'):
-            self.polls += 1
-            if self.events:
-                self.events.pop(0)(self)
-            elif self.polls > 1000:
-                raise AssertionError('Firmware wait did not terminate')
-            self.tick += 10
-            self.pwm_history.append(self.get32(0x40012C34))
+        elif at('grbl_platform_task') and self.real_realtime:
+            self.advance()
+        elif at('protocol_execute_realtime') and not self.real_realtime:
+            self.advance()
             # Substitute realtime service with the actual platform task.
             uc.reg_write(UC_ARM_REG_PC, self.symbols['grbl_platform_task'] | 1)
+
+    def advance(self):
+        self.polls += 1
+        if self.events:
+            self.events.pop(0)(self)
+        elif self.polls > 1000:
+            raise AssertionError('Firmware wait did not terminate')
+        self.tick += 10
+        self.pwm_history.append(self.get32(0x40012C34))
+
+    def gc(self, text):
+        self.uc.mem_write(0x2000E000, text.encode('ascii') + b'\0')
+        return self.call('gc_execute_line', 0x2000E000)
 
     def call(self, name, value=0, second=0, third=0):
         self.uc.reg_write(UC_ARM_REG_SP, 0x2000F000)
@@ -240,7 +251,7 @@ class FirmwareTests(unittest.TestCase):
     def test_final_stitch_cycle_precedes_trim(self):
         b = self.b
         b.call('embroidery_stitch_complete')
-        b.put32(0x40011008, 1 << 6)  # OUT1 enable
+        b.call('grbl_platform_spindle_set_enable', 1)  # Software motor state; OUT1 is the pause lamp
         b.events = [level(0), level(1), level(0)]
         b.call('embroidery_trim')
         self.assertEqual(b.polls, 103)
@@ -475,7 +486,7 @@ class FirmwareTests(unittest.TestCase):
         b.uc.mem_write(0x0803F800, bytes(image))
         b.reload_settings()
         self.assertEqual(bytes(b.read('settings')[:110]), bytes(old[:110]))
-        self.assertEqual(b.read('EE_Buffer')[0], 14)
+        self.assertEqual(b.read('EE_Buffer')[0], 15)
         self.assertEqual(bytes(b.read('EE_Buffer')[512:768]), bytes(range(256)))
         b.serial.clear()
         self.assertEqual(b.command('$$'), 0)

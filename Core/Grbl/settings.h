@@ -27,7 +27,8 @@
 
 // Version of the EEPROM data. Will be used to migrate existing data from older versions of Grbl
 // when firmware is upgraded. Always stored in byte 0 of eeprom
-#define SETTINGS_VERSION 14  // Adds the configurable embroidery PWM profile.
+#define SETTINGS_VERSION 15  // Embroidery workflow settings.
+#define SETTINGS_VERSION_LEGACY_PWM_PROFILE 14
 #define SETTINGS_VERSION_LEGACY_PWM_MINIMUM 13
 #define SETTINGS_VERSION_LEGACY_PROBE_RESUME 12
 #define SETTINGS_VERSION_LEGACY_4_AXIS 11
@@ -111,6 +112,12 @@ typedef struct {
   uint16_t embroidery_neutral_pwm; // $34.
   uint16_t embroidery_long_pwm;    // $35, stitch length >= 8 mm.
   uint16_t embroidery_short_pwm;   // $36, stitch length <= 2 mm.
+  uint16_t embroidery_start_pwm;   // $37, permille; 0 uses long-stitch speed.
+  uint8_t embroidery_auto_start;   // $38.
+  uint8_t embroidery_tail_stitches; // $40, 0..10.
+  float embroidery_trim_length;   // $39, mm; 0 disables automatic trim.
+  uint8_t embroidery_monochrome;  // $41.
+
 } settings_t;
 extern settings_t settings;
 

@@ -44,7 +44,7 @@
   #define X_LIMIT_BIT 0
   #define Y_LIMIT_BIT 1
   #define Z_LIMIT_BIT 2
-  #define LIMIT_MASK ((1U<<X_LIMIT_BIT)|(1U<<Y_LIMIT_BIT)|(1U<<Z_LIMIT_BIT))
+  #define LIMIT_MASK ((1U<<X_LIMIT_BIT)|(1U<<Y_LIMIT_BIT))
 
   #define CONTROL_RESET_BIT 0
   #define CONTROL_FEED_HOLD_BIT 1

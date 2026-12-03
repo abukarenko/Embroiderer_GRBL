@@ -358,6 +358,9 @@ void spindle_stop()
 #endif
 {
   if (sys.abort) { return; } // Block during abort.
+#ifdef GRBL_STM32_HAL
+  if (state != SPINDLE_DISABLE) { embroidery_remember_speed(rpm); }
+#endif
   if (state == SPINDLE_DISABLE) { // Halt or set spindle direction and rpm.
   
     #ifdef VARIABLE_SPINDLE

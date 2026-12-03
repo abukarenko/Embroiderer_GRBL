@@ -46,12 +46,7 @@ static void protocol_execute_touch_action()
   }
   if (action != BOARD_TOUCH_ACTION_SPINDLE_TOGGLE) { return; }
   if (embroidery_accessory_busy()) { return; }
-  if (sys.suspend) {
-    if (sys.state == STATE_HOLD) {
-      system_set_exec_accessory_override_flag(EXEC_SPINDLE_OVR_STOP);
-    }
-    return;
-  }
+  if (sys.suspend) { return; }
   (void)gc_execute_line(spindle_get_state() == SPINDLE_STATE_DISABLE ?
                         "M3" : "M5");
 }
@@ -242,6 +237,7 @@ void protocol_execute_realtime()
 {
   protocol_exec_rt_system();
   grbl_platform_task();
+  embroidery_service_pause();
   if (sys.suspend) { protocol_exec_rt_suspend(); }
 }
 
@@ -275,10 +271,16 @@ void protocol_exec_rt_system()
   }
 
   rt_exec = sys_rt_exec_state; // Copy volatile sys_rt_exec_state.
+  if ((rt_exec & EXEC_FEED_HOLD) && !(rt_exec & (EXEC_RESET | EXEC_SAFETY_DOOR | EXEC_SLEEP | EXEC_MOTION_CANCEL)) &&
+      embroidery_defer_hold()) {
+    system_clear_exec_state_flag(EXEC_FEED_HOLD);
+    rt_exec &= ~EXEC_FEED_HOLD;
+  }
   if (rt_exec) {
 
     // Execute system abort.
     if (rt_exec & EXEC_RESET) {
+      spindle_stop();
       sys.abort = true;  // Only place this is set true.
       return; // Nothing else to do but exit.
     }
@@ -384,6 +386,7 @@ void protocol_exec_rt_system()
         }
         // Cycle start only when IDLE or when a hold is complete and ready to resume.
         if ((sys.state == STATE_IDLE) || ((sys.state & STATE_HOLD) && (sys.suspend & SUSPEND_HOLD_COMPLETE))) {
+          if (sys.state == STATE_HOLD) { embroidery_allow_start(1U); }
           if (sys.state == STATE_HOLD && sys.spindle_stop_ovr) {
             sys.spindle_stop_ovr |= SPINDLE_STOP_OVR_RESTORE_CYCLE; // Set to restore in suspend routine and cycle start after.
           } else {
@@ -583,6 +586,7 @@ static void protocol_exec_rt_suspend()
 
     // Block until initial hold is complete and the machine has stopped motion.
     if (sys.suspend & SUSPEND_HOLD_COMPLETE) {
+      if (sys.state == STATE_HOLD) { spindle_stop(); }
 
       // Parking manager. Handles de/re-energizing, switch state checks, and parking motions for 
       // the safety door and sleep states.
@@ -754,41 +758,11 @@ static void protocol_exec_rt_suspend()
 
       } else {
 
-        // Feed hold manager. Controls spindle stop override states.
-        // NOTE: Hold ensured as completed by condition check at the beginning of suspend routine.
-        if (sys.spindle_stop_ovr) {
-          // Handles beginning of spindle stop
-          if (sys.spindle_stop_ovr & SPINDLE_STOP_OVR_INITIATE) {
-            if (gc_state.modal.spindle != SPINDLE_DISABLE) {
-              spindle_set_state(SPINDLE_DISABLE,0.0f); // De-energize
-              sys.spindle_stop_ovr = SPINDLE_STOP_OVR_ENABLED; // Set stop override state to enabled, if de-energized.
-            } else {
-              sys.spindle_stop_ovr = SPINDLE_STOP_OVR_DISABLED; // Clear stop override state
-            }
-          // Handles restoring of spindle state
-          } else if (sys.spindle_stop_ovr & (SPINDLE_STOP_OVR_RESTORE | SPINDLE_STOP_OVR_RESTORE_CYCLE)) {
-            if (gc_state.modal.spindle != SPINDLE_DISABLE) {
-              report_feedback_message(MESSAGE_SPINDLE_RESTORE);
-              if (bit_istrue(settings.flags,BITFLAG_LASER_MODE)) {
-                // When in laser mode, ignore spindle spin-up delay. Set to turn on laser when cycle starts.
-                bit_true(sys.step_control, STEP_CONTROL_UPDATE_SPINDLE_PWM);
-              } else {
-                spindle_set_state((restore_condition & (PL_COND_FLAG_SPINDLE_CW | PL_COND_FLAG_SPINDLE_CCW)), restore_spindle_speed);
-              }
-            }
-            if (sys.spindle_stop_ovr & SPINDLE_STOP_OVR_RESTORE_CYCLE) {
-              system_set_exec_state_flag(EXEC_CYCLE_START);  // Set to resume program.
-            }
-            sys.spindle_stop_ovr = SPINDLE_STOP_OVR_DISABLED; // Clear stop override state
-          }
-        } else {
-          // Handles spindle state during hold. NOTE: Spindle speed overrides may be altered during hold state.
-          // NOTE: STEP_CONTROL_UPDATE_SPINDLE_PWM is automatically reset upon resume in step generator.
-          if (bit_istrue(sys.step_control, STEP_CONTROL_UPDATE_SPINDLE_PWM)) {
-            spindle_set_state((restore_condition & (PL_COND_FLAG_SPINDLE_CW | PL_COND_FLAG_SPINDLE_CCW)), restore_spindle_speed);
-            bit_false(sys.step_control, STEP_CONTROL_UPDATE_SPINDLE_PWM);
-          }
-        }
+        /* Keep the pedal neutral throughout an operator hold, including
+           spindle overrides. The next stitch owns restart and synchronization. */
+        spindle_stop();
+        sys.spindle_stop_ovr = SPINDLE_STOP_OVR_DISABLED;
+        bit_false(sys.step_control, STEP_CONTROL_UPDATE_SPINDLE_PWM);
 
       }
     }

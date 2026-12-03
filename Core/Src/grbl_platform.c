@@ -9,6 +9,138 @@ static uint8_t embroidery_permit;
 static volatile uint8_t embroidery_between_stitches;
 static volatile uint8_t embroidery_trimming;
 static uint32_t embroidery_trim_started;
+static volatile uint8_t embroidery_motor_enabled;
+static uint8_t embroidery_motion_active;
+static uint8_t embroidery_pause_pending;
+static uint8_t embroidery_pause_boundary;
+static uint8_t embroidery_tail_pause;
+static uint8_t embroidery_tail_armed = 1U;
+static uint8_t embroidery_tail_count;
+static uint8_t embroidery_tail_due;
+static uint8_t embroidery_finishing;
+static uint8_t embroidery_trim_completed;
+static uint8_t embroidery_thread_present;
+static float embroidery_jump_length;
+static uint8_t embroidery_auto_allowed = 1U;
+static float embroidery_last_speed;
+
+void embroidery_allow_start(uint8_t allowed)
+{
+  embroidery_auto_allowed = allowed;
+}
+
+uint8_t embroidery_start_allowed(void)
+{
+  return embroidery_auto_allowed;
+}
+
+uint8_t embroidery_can_auto_start(void)
+{
+  return settings.embroidery_auto_start && embroidery_auto_allowed;
+}
+
+float embroidery_start_speed(void)
+{
+  float speed = embroidery_last_speed;
+  if (speed <= settings.embroidery_neutral_pwm || speed > settings.embroidery_short_pwm) {
+    speed = settings.embroidery_start_pwm ? settings.embroidery_start_pwm : settings.embroidery_long_pwm;
+  }
+  return speed;
+}
+
+void embroidery_remember_speed(float speed)
+{
+  if (speed > settings.embroidery_neutral_pwm) {
+    embroidery_last_speed = speed > settings.embroidery_short_pwm ? settings.embroidery_short_pwm : speed;
+  }
+}
+static uint8_t button_raw = 1U, button_stable = 1U;
+static uint32_t button_changed;
+
+void embroidery_begin(void)
+{
+  embroidery_auto_allowed = 1U;
+  embroidery_tail_armed = 1U;
+  embroidery_tail_count = embroidery_tail_due = 0U;
+  embroidery_thread_present = 0U;
+  embroidery_jump_length = 0.0f;
+}
+
+uint8_t embroidery_defer_hold(void)
+{
+  if (!embroidery_pause_boundary && !embroidery_trimming &&
+      (embroidery_motion_active || embroidery_between_stitches || embroidery_waiting)) {
+    embroidery_pause_pending = 1U;
+    return 1U;
+  }
+  return 0U;
+}
+
+void embroidery_motion_set_active(uint8_t active)
+{
+  embroidery_motion_active = active;
+}
+
+static uint8_t embroidery_pause(uint8_t tail)
+{
+  uint8_t enabled = embroidery_motor_enabled;
+  float speed = embroidery_start_speed();
+  embroidery_pause_boundary = 1U;
+  if (!embroidery_finish_stitch()) { embroidery_pause_boundary = 0U; return 0U; }
+  tail |= embroidery_tail_due;
+  embroidery_tail_due = 0U;
+  spindle_stop();
+  embroidery_pause_pending = 0U;
+  embroidery_tail_pause = tail;
+  if (tail) { printPgmString(PSTR("[MSG:Cut thread tail, then Cycle Start]\r\n")); }
+  system_set_exec_state_flag(EXEC_FEED_HOLD);
+  protocol_execute_realtime();
+  embroidery_tail_pause = embroidery_pause_boundary = 0U;
+  if (sys.abort) { return 0U; }
+  if (enabled) { spindle_set_state(SPINDLE_ENABLE_CW, speed); }
+  return 1U;
+}
+
+void embroidery_service_pause(void)
+{
+  if (embroidery_pause_pending && !embroidery_motion_active &&
+      !embroidery_waiting && !embroidery_pause_boundary && !embroidery_trimming) {
+    (void)embroidery_pause(0U);
+  }
+}
+
+void embroidery_before_jump(float length)
+{
+  if (length <= 0.0f) { return; }
+  embroidery_jump_length += length;
+  while (settings.embroidery_trim_length > 0.0f && embroidery_thread_present &&
+         embroidery_jump_length > settings.embroidery_trim_length) {
+    embroidery_trim();
+    if (sys.abort) { return; }
+    /* A hold cancels the trim pulse. Retry after Resume before moving XY. */
+  }
+}
+
+static void embroidery_button_task(uint32_t now)
+{
+  /* IN3 uses the same active-low optocoupled input convention as IN1/IN2.
+     Ignore a held button at boot until it has been released. */
+  uint8_t pressed = HAL_GPIO_ReadPin(Z_LIMIT_GPIO_Port, Z_LIMIT_Pin) == GPIO_PIN_RESET;
+  if (pressed != button_raw) { button_raw = pressed; button_changed = now; }
+  if (pressed != button_stable && (uint32_t)(now - button_changed) >= 30U) {
+    button_stable = pressed;
+    if (pressed && !(sys.state & (STATE_ALARM | STATE_CHECK_MODE | STATE_HOMING | STATE_SLEEP | STATE_SAFETY_DOOR))) {
+      if (sys.state == STATE_HOLD && (sys.suspend & SUSPEND_HOLD_COMPLETE)) {
+        system_set_exec_state_flag(EXEC_CYCLE_START);
+      } else if (!embroidery_pause_pending && sys.state != STATE_HOLD) {
+        system_set_exec_state_flag(EXEC_FEED_HOLD);
+      }
+    }
+  }
+  uint8_t led = sys.state == STATE_HOLD;
+  if (embroidery_tail_pause) { led = ((now / 250U) & 1U) != 0U; }
+  HAL_GPIO_WritePin(OUT1_GPIO_Port, OUT1_Pin, led ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
 
 uint16_t embroidery_speed_for_distance_squared(float distance_squared)
 {
@@ -41,6 +173,8 @@ static void embroidery_sensor_task(void)
   if (embroidery_trimming &&
       ((uint32_t)(HAL_GetTick() - embroidery_trim_started) >= EMBROIDERY_TRIM_MS ||
        sys.state != STATE_IDLE || sys.abort)) {
+    embroidery_trim_completed = !sys.abort && sys.state == STATE_IDLE &&
+      (uint32_t)(HAL_GetTick() - embroidery_trim_started) >= EMBROIDERY_TRIM_MS;
     grbl_platform_spindle_set_pwm(0U);
     grbl_platform_spindle_set_enable(0U);
   }
@@ -58,27 +192,54 @@ static void embroidery_sensor_task(void)
 
 uint8_t embroidery_wait_stitch(void)
 {
-  embroidery_waiting = 1U;
-  embroidery_armed = 0U;
-  embroidery_permit = 0U;
-  while (!embroidery_permit) {
-    protocol_execute_realtime();
-    if (sys.abort) { embroidery_waiting = 0U; return 0U; }
+  for (;;) {
+    embroidery_waiting = 1U;
+    embroidery_armed = embroidery_permit = 0U;
+    while (!embroidery_permit) {
+      protocol_execute_realtime();
+      if (sys.abort) { embroidery_waiting = 0U; return 0U; }
+    }
+    embroidery_waiting = 0U;
+    if (embroidery_between_stitches) {
+      embroidery_thread_present = 1U;
+      if (embroidery_tail_armed && settings.embroidery_tail_stitches &&
+          ++embroidery_tail_count >= settings.embroidery_tail_stitches) {
+        embroidery_tail_armed = 0U;
+        embroidery_tail_due = 1U;
+      }
+    }
+    embroidery_between_stitches = 0U;
+    if (!embroidery_pause_boundary && (embroidery_pause_pending || embroidery_tail_due)) {
+      uint8_t tail = embroidery_tail_due;
+      uint8_t finishing = embroidery_finishing;
+      embroidery_tail_due = 0U;
+      if (!embroidery_pause(tail)) { return 0U; }
+      /* A finishing cycle belongs to the previous stitch; its caller starts
+         a fresh wait before any subsequent XY block. */
+      if (finishing) { return 1U; }
+      continue;
+    }
+    return 1U;
   }
-  embroidery_waiting = 0U;
-  embroidery_between_stitches = 0U;
-  return 1U;
 }
 
 void embroidery_stitch_complete(void)
 {
   embroidery_between_stitches = 1U;
+  embroidery_jump_length = 0.0f;
+  if (embroidery_tail_armed && settings.embroidery_tail_stitches &&
+      embroidery_tail_count + 1U >= settings.embroidery_tail_stitches) {
+    (void)embroidery_finish_stitch();
+  }
 }
 
 uint8_t embroidery_finish_stitch(void)
 {
   if (embroidery_between_stitches && grbl_platform_spindle_get_enable()) {
-    return embroidery_wait_stitch();
+    embroidery_finishing = 1U;
+    uint8_t result = embroidery_wait_stitch();
+    embroidery_finishing = 0U;
+    return result;
   }
   return !sys.abort;
 }
@@ -101,6 +262,7 @@ void embroidery_trim(void)
   }
   embroidery_trim_started = HAL_GetTick();
   embroidery_trimming = 1U;
+  embroidery_trim_completed = 0U;
   BoardTest_SetSpindlePwmMinimum(0U);
   BoardTest_SetSpindlePwm(settings.embroidery_trim_pwm);
   if (!primask) { __enable_irq(); }
@@ -109,9 +271,18 @@ void embroidery_trim(void)
     protocol_execute_realtime();
     if (sys.abort || !embroidery_trimming) { break; }
   }
+  uint8_t completed = embroidery_trim_completed ||
+    (embroidery_trimming && !sys.abort && sys.state == STATE_IDLE &&
+     (uint32_t)(HAL_GetTick() - started) >= EMBROIDERY_TRIM_MS);
   embroidery_trimming = 0U;
   grbl_platform_spindle_set_pwm(0U);
   grbl_platform_spindle_set_enable(0U);
+  if (completed) {
+    embroidery_thread_present = 0U;
+    embroidery_tail_armed = 1U;
+    embroidery_tail_count = embroidery_tail_due = 0U;
+    embroidery_jump_length = 0.0f;
+  }
 }
 
 static const char *grbl_state_text(uint8_t state)
@@ -157,6 +328,7 @@ void grbl_platform_task(void)
 {
   uint32_t now = HAL_GetTick();
 
+  embroidery_button_task(now);
   embroidery_sensor_task();
 
   if ((uint32_t)(now - grbl_display_sample_tick) >= 1000U) {
@@ -270,9 +442,6 @@ uint8_t grbl_platform_limits_state(void)
   if (HAL_GPIO_ReadPin(Y_LIMIT_GPIO_Port, Y_LIMIT_Pin) == GPIO_PIN_SET) {
     state |= (1U << 1);
   }
-  if (HAL_GPIO_ReadPin(Z_LIMIT_GPIO_Port, Z_LIMIT_Pin) == GPIO_PIN_SET) {
-    state |= (1U << 2);
-  }
   return state;
 }
 
@@ -290,6 +459,13 @@ void grbl_platform_spindle_init(void)
 {
   embroidery_waiting = embroidery_armed = embroidery_permit = 0U;
   embroidery_between_stitches = embroidery_trimming = 0U;
+  embroidery_motion_active = embroidery_pause_pending = 0U;
+  embroidery_last_speed = 0.0f;
+  embroidery_pause_boundary = embroidery_tail_pause = 0U;
+  embroidery_finishing = embroidery_trim_completed = 0U;
+  button_raw = button_stable = 1U;
+  button_changed = HAL_GetTick();
+  embroidery_begin();
   grbl_platform_spindle_set_pwm(SPINDLE_PWM_OFF_VALUE);
   grbl_platform_spindle_set_enable(0U);
   grbl_platform_spindle_set_direction(0U);
@@ -297,7 +473,7 @@ void grbl_platform_spindle_init(void)
 
 void grbl_platform_spindle_set_enable(uint8_t enabled)
 {
-  write_axis_pin(OUT1_GPIO_Port, OUT1_Pin, enabled);
+  embroidery_motor_enabled = enabled;
 }
 
 void grbl_platform_spindle_set_direction(uint8_t ccw)
@@ -327,7 +503,7 @@ void grbl_platform_spindle_set_minimum_percent(uint8_t percent)
 
 uint8_t grbl_platform_spindle_get_enable(void)
 {
-  return HAL_GPIO_ReadPin(OUT1_GPIO_Port, OUT1_Pin) == GPIO_PIN_SET;
+  return embroidery_motor_enabled;
 }
 
 uint8_t grbl_platform_spindle_get_direction(void)

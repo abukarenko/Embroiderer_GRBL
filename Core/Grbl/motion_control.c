@@ -45,19 +45,38 @@ void mc_line(float *target, plan_line_data_t *pl_data)
   uint8_t jog = (pl_data->condition & PL_COND_FLAG_NO_FEED_OVERRIDE) != 0U;
   uint8_t stitch = !jog &&
     !(pl_data->condition & PL_COND_FLAG_RAPID_MOTION) &&
+    (pl_data->spindle_speed > settings.embroidery_neutral_pwm || embroidery_can_auto_start() ||
+     (EMBROIDERY_AUTO_SPEED && embroidery_start_allowed())) &&
     (pl_data->condition & (PL_COND_FLAG_SPINDLE_CW | PL_COND_FLAG_SPINDLE_CCW));
   if (!jog) { protocol_buffer_synchronize(); }
   if (sys.abort) { return; }
+  int32_t x = lroundf(target[X_AXIS] * settings.steps_per_mm[X_AXIS]);
+  int32_t y = lroundf(target[Y_AXIS] * settings.steps_per_mm[Y_AXIS]);
+  uint8_t nonzero = x != sys_position[X_AXIS] || y != sys_position[Y_AXIS];
+  if (!jog && !(pl_data->condition & PL_COND_FLAG_RAPID_MOTION) && nonzero &&
+      !stitch && embroidery_can_auto_start()) {
+    stitch = 1U;
+    gc_state.modal.spindle = SPINDLE_ENABLE_CW;
+    pl_data->condition |= PL_COND_FLAG_SPINDLE_CW;
+    pl_data->spindle_speed = embroidery_start_speed();
+    gc_state.spindle_speed = pl_data->spindle_speed;
+  }
   if (jog || (pl_data->condition & PL_COND_FLAG_RAPID_MOTION)) {
     if (!embroidery_finish_stitch()) { return; }
+    if (!jog && nonzero) {
+      float actual[N_AXIS];
+      system_convert_array_steps_to_mpos(actual, sys_position);
+      float dx = target[X_AXIS] - actual[X_AXIS];
+      float dy = target[Y_AXIS] - actual[Y_AXIS];
+      embroidery_before_jump(sqrtf(dx*dx + dy*dy));
+      if (sys.abort) { return; }
+    }
     spindle_stop();
     pl_data->condition &= ~(PL_COND_FLAG_SPINDLE_CW | PL_COND_FLAG_SPINDLE_CCW);
     pl_data->spindle_speed = 0.0f;
   }
   if (stitch) {
-    int32_t x = lroundf(target[X_AXIS] * settings.steps_per_mm[X_AXIS]);
-    int32_t y = lroundf(target[Y_AXIS] * settings.steps_per_mm[Y_AXIS]);
-    if (x == sys_position[X_AXIS] && y == sys_position[Y_AXIS]) { return; }
+    if (!nonzero) { return; }
 #if EMBROIDERY_AUTO_SPEED
     float actual[N_AXIS];
     system_convert_array_steps_to_mpos(actual, sys_position);
@@ -65,8 +84,13 @@ void mc_line(float *target, plan_line_data_t *pl_data)
     float dy = target[Y_AXIS] - actual[Y_AXIS];
     pl_data->spindle_speed = embroidery_speed_for_distance_squared(dx*dx + dy*dy);
 #endif
+    if (pl_data->spindle_speed <= settings.embroidery_neutral_pwm && embroidery_can_auto_start()) {
+      pl_data->spindle_speed = embroidery_start_speed();
+      gc_state.spindle_speed = pl_data->spindle_speed;
+    }
+    embroidery_motion_set_active(1U);
     spindle_set_state(SPINDLE_ENABLE_CW, pl_data->spindle_speed);
-    if (!embroidery_wait_stitch()) { return; }
+    if (!embroidery_wait_stitch()) { embroidery_motion_set_active(0U); return; }
   }
 
   // NOTE: Backlash compensation may be installed here. It will need direction info to track when
@@ -87,7 +111,7 @@ void mc_line(float *target, plan_line_data_t *pl_data)
   // Remain in this loop until there is room in the buffer.
   do {
     protocol_execute_realtime(); // Check for any run-time commands
-    if (sys.abort) { return; } // Bail, if system abort.
+    if (sys.abort) { embroidery_motion_set_active(0U); return; } // Bail, if system abort.
     if ( plan_check_full_buffer() ) { protocol_auto_cycle_start(); } // Auto-cycle start when buffer is full.
     else { break; }
   } while (1);
@@ -103,7 +127,9 @@ void mc_line(float *target, plan_line_data_t *pl_data)
 		}
 	}
   if (!jog) { protocol_buffer_synchronize(); }
+  embroidery_motion_set_active(0U);
   if (stitch && !sys.abort) { embroidery_stitch_complete(); }
+  embroidery_service_pause();
 }
 
 

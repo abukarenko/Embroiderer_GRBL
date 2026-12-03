@@ -75,6 +75,8 @@ uint8_t gc_execute_line(char *line)
   memset(&gc_block, 0, sizeof(parser_block_t)); // Initialize the parser block struct.
   memcpy(&gc_block.modal,&gc_state.modal,sizeof(gc_modal_t)); // Copy current modes
 
+  uint8_t trim_request = 0U, begin_request = 0U;
+  uint8_t explicit_spindle = 0U, explicit_zero_speed = 0U;
   uint8_t axis_command = AXIS_COMMAND_NONE;
   uint8_t axis_0, axis_1, axis_linear;
   uint8_t coord_select = 0; // Tracks G10 P coordinate selection for execution
@@ -258,23 +260,31 @@ uint8_t gc_execute_line(char *line)
             break;
 					case 3: case 4: case 5:
             word_bit = MODAL_GROUP_M7;
+            explicit_spindle = (uint8_t)int_value;
             switch(int_value) {
               case 3: gc_block.modal.spindle = SPINDLE_ENABLE_CW; break;
               case 4: gc_block.modal.spindle = SPINDLE_ENABLE_CCW; break;
               case 5: gc_block.modal.spindle = SPINDLE_DISABLE; break;
             }
             break;
+          case 100:
+            word_bit = MODAL_GROUP_M4;
+            begin_request = 1U;
+            break;
+          case 8:
+            word_bit = MODAL_GROUP_M8;
+            trim_request = 1U;
+            break;
           #ifdef ENABLE_M7
-            case 7: case 8: case 9:
+            case 7: case 9:
           #else
-            case 8: case 9:
+            case 9:
           #endif
             word_bit = MODAL_GROUP_M8;
             switch(int_value) {
               #ifdef ENABLE_M7
                 case 7: gc_block.modal.coolant = COOLANT_MIST_ENABLE; break;
               #endif
-              case 8: gc_block.modal.coolant = COOLANT_FLOOD_ENABLE; break;
               case 9: gc_block.modal.coolant = COOLANT_DISABLE; break;
             }
             break;
@@ -315,7 +325,7 @@ uint8_t gc_execute_line(char *line)
           // NOTE: For certain commands, P value must be an integer, but none of these commands are supported.
           // case 'Q': // Not supported
           case 'R': word_bit = WORD_R; gc_block.values.r = value; break;
-          case 'S': word_bit = WORD_S; gc_block.values.s = value; break;
+          case 'S': word_bit = WORD_S; gc_block.values.s = value; explicit_zero_speed = value == 0.0f; break;
 		  case 'T': word_bit = WORD_T;
 				if (value > MAX_TOOL_NUMBER) { FAIL(STATUS_GCODE_MAX_VALUE_EXCEEDED); }
 					gc_block.values.t = int_value;
@@ -924,6 +934,25 @@ uint8_t gc_execute_line(char *line)
     pl_data->line_number = gc_state.line_number; // Record data for planner use.
   #endif
 
+  if (sys.state != STATE_CHECK_MODE) {
+    if (begin_request) {
+      protocol_buffer_synchronize();
+      if (!embroidery_finish_stitch() || sys.abort) { return STATUS_OK; }
+      spindle_stop();
+      embroidery_begin();
+    }
+    if (trim_request) {
+      embroidery_trim();
+      if (sys.abort) { return STATUS_OK; }
+    }
+    if (explicit_spindle) {
+      embroidery_allow_start(explicit_spindle == 3U);
+    }
+    if (explicit_zero_speed) {
+      embroidery_allow_start(0U);
+    }
+  }
+
   // [1. Comments feedback ]:  NOT SUPPORTED
 
   // [2. Set feed rate mode ]:
@@ -1105,8 +1134,14 @@ uint8_t gc_execute_line(char *line)
   // M0,M1,M2,M30: Perform non-running program flow actions. During a program pause, the buffer may
   // refill and can only be resumed by the cycle start run-time command.
   gc_state.modal.program_flow = gc_block.modal.program_flow;
+  if (gc_state.modal.program_flow == 6 && settings.embroidery_monochrome) {
+    gc_state.modal.program_flow = PROGRAM_FLOW_RUNNING;
+  }
   if (gc_state.modal.program_flow) {
     protocol_buffer_synchronize(); // Sync and finish all remaining buffered motions before moving on.
+    if (gc_state.modal.program_flow == PROGRAM_FLOW_COMPLETED_M2 && sys.state != STATE_CHECK_MODE) {
+      if (!embroidery_finish_stitch()) { return STATUS_OK; }
+    }
     if (gc_state.modal.program_flow == 6 ||
         gc_state.modal.program_flow == PROGRAM_FLOW_COMPLETED_M30) {
       embroidery_trim();
@@ -1120,6 +1155,7 @@ uint8_t gc_execute_line(char *line)
     }
     if (gc_state.modal.program_flow == PROGRAM_FLOW_PAUSED) {
       if (sys.state != STATE_CHECK_MODE) {
+        embroidery_allow_start(1U);
         system_set_exec_state_flag(EXEC_FEED_HOLD); // Use feed hold for program pause.
         protocol_execute_realtime(); // Execute suspend.
       }
@@ -1157,6 +1193,7 @@ uint8_t gc_execute_line(char *line)
         spindle_set_state(SPINDLE_DISABLE,0.0f);
         coolant_set_state(COOLANT_DISABLE);
       }
+      if (sys.state != STATE_CHECK_MODE) { embroidery_begin(); }
       report_feedback_message(MESSAGE_PROGRAM_END);
     }
     gc_state.modal.program_flow = PROGRAM_FLOW_RUNNING; // Reset program flow.

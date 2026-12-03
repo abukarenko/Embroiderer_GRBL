@@ -688,7 +688,7 @@ static uint8_t tft_get_button_enabled(uint8_t button) {
     case 0U:
       return HAL_GPIO_ReadPin(OUT3_GPIO_Port, OUT3_Pin) == GPIO_PIN_SET;
     case 1U:
-      return HAL_GPIO_ReadPin(OUT1_GPIO_Port, OUT1_Pin) == GPIO_PIN_SET;
+      return grbl_platform_spindle_get_enable();
     case 2U:
       return (sys.state & STATE_HOLD) != 0U;
     case 3U:
@@ -800,7 +800,7 @@ static void tft_execute_button(uint8_t button) {
     case 2U:
       if (sys.state & STATE_HOLD) {
         system_set_exec_state_flag(EXEC_CYCLE_START);
-      } else if (sys.state & (STATE_CYCLE | STATE_JOG)) {
+      } else if (sys.state == STATE_IDLE || sys.state & (STATE_CYCLE | STATE_JOG)) {
         system_set_exec_state_flag(EXEC_FEED_HOLD);
       }
       break;
